@@ -26,8 +26,8 @@ lesson in LearnHarness → knowledge graph → this plugin → cards (e.g. Russi
 ## Install
 
 ```bash
-git clone https://github.com/Krasobas/learnharness-telegram-cards.git
-cd learnharness-telegram-cards
+git clone https://github.com/Krasobas/learnharness-flipi-sync.git
+cd learnharness-flipi-sync
 make install          # Linux; macOS: make install LH_DATA="$HOME/Library/Application Support/LearnHarness/data"
 ```
 
