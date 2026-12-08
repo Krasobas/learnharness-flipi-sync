@@ -33,7 +33,7 @@ install: check ## Install into LearnHarness (keeps the plugin's data/); restart 
 	@if [ -d "$(TARGET)/dist" ]; then mv "$(TARGET)/dist" "$(TARGET)/dist.old"; fi
 	@mv "$(TARGET)/dist.new" "$(TARGET)/dist" && rm -rf "$(TARGET)/dist.old"
 	@echo "✓ installed $(PLUGIN_ID) $(VERSION) → $(TARGET)/dist"
-	@echo "  Restart LearnHarness, then Settings → Community plugins → enable “Telegram Cards (flipi)”."
+	@echo "  Restart LearnHarness, then Settings → Community plugins → enable “Telegram Cards”."
 
 .PHONY: uninstall
 uninstall: ## Remove the installed code (keeps data/ with settings and sync state)

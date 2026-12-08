@@ -1,22 +1,21 @@
 "use strict";
-// flipi-sync backend.
+// Telegram Cards backend (plugin id kept as "flipi-sync" so existing installs keep their state).
 //
 // After lessons, new knowledge-graph propositions are turned into flashcards
-// by a plugin worker (your configured LearnHarness model) and sent to a
-// self-hosted flipi Telegram bot. State is kept per proposition id, so every
+// by a plugin worker (your configured LearnHarness model) and sent to your
+// telegram-cards-bot. State is kept per proposition id, so every
 // fact is sent once; failures are retried on later runs, up to a limit.
 
 const path = require("node:path");
 const crypto = require("node:crypto");
 const { readJson, writeJson } = require("./lib/store.cjs");
-const { createClient } = require("./lib/flipi.cjs");
+const { createClient } = require("./lib/bot.cjs");
 const cards = require("./lib/cards.cjs");
 
 const DEFAULT_SETTINGS = Object.freeze({
 	autoSync: true,
-	flipiUrl: "http://127.0.0.1:8094",
-	botToken: "",
-	telegramUserId: "",
+	botUrl: "http://127.0.0.1:8094",
+	apiKey: "",
 	deckName: "LearnHarness",
 	language: "ru",
 	model: "cheap", // "cheap" | "strong" | "<provider>/<model id>"
@@ -30,18 +29,24 @@ const MAX_ATTEMPTS = 3;
 const PERIODIC_MS = 15 * 60 * 1000;
 const LOG_LIMIT = 50;
 
+// Settings from 0.1.x (flipi) are converted: the URL is kept, flipi credentials are dropped.
+function migrateSettings(raw) {
+	const { flipiUrl, botToken, telegramUserId, ...rest } = raw || {};
+	if (flipiUrl && !rest.botUrl) rest.botUrl = flipiUrl;
+	return rest;
+}
+
 function validateSettings(next) {
 	const s = { ...DEFAULT_SETTINGS, ...next };
 	const errors = [];
 	if (typeof s.autoSync !== "boolean") errors.push("autoSync must be true/false");
 	try {
-		const url = new URL(s.flipiUrl);
+		const url = new URL(s.botUrl);
 		if (!["http:", "https:"].includes(url.protocol)) throw new Error();
 	} catch {
-		errors.push("flipi URL must be an http(s) URL");
+		errors.push("bot URL must be an http(s) URL");
 	}
-	if (s.botToken && !/^\d+:[\w-]{20,}$/.test(s.botToken)) errors.push("bot token looks wrong (expected 123456:ABC…)");
-	if (s.telegramUserId && !/^\d{3,15}$/.test(String(s.telegramUserId))) errors.push("Telegram user id must be digits");
+	if (s.apiKey && !/^\S{24,}$/.test(s.apiKey)) errors.push("API key looks wrong (expected the API_KEY from the bot's .env)");
 	if (!String(s.deckName).trim()) errors.push("deck name is empty");
 	if (!(s.language in cards.LANGUAGES)) errors.push(`language must be one of ${Object.keys(cards.LANGUAGES).join(", ")}`);
 	if (!/^(cheap|strong|[^/\s]+\/\S+)$/.test(s.model)) errors.push('model must be "cheap", "strong" or "provider/model-id"');
@@ -55,15 +60,15 @@ function validateSettings(next) {
 
 function activate(ctx) {
 	if (!ctx.workers?.register || !ctx.learning?.graph) {
-		throw new Error("This LearnHarness build lacks the worker/learning APIs flipi-sync needs.");
+		throw new Error("This LearnHarness build lacks the worker/learning APIs this plugin needs.");
 	}
 
 	const files = {
 		settings: path.join(ctx.dataDirectory, "settings.json"),
 		state: path.join(ctx.dataDirectory, "state.json"),
 	};
-	let settings = validateSettings(readJson(files.settings, {}));
-	let state = readJson(files.state, null) ?? { version: 1, baselineAt: null, facts: {}, deckId: null, lastRun: null, log: [] };
+	let settings = validateSettings(migrateSettings(readJson(files.settings, {})));
+	let state = readJson(files.state, null) ?? { version: 1, baselineAt: null, facts: {}, lastRun: null, log: [] };
 	if (state.version !== 1) throw new Error(`state.json has unsupported version ${state.version}; refusing to rewrite it.`);
 
 	let running = null; // Promise of the current run
@@ -112,15 +117,9 @@ function activate(ctx) {
 			.map((p) => ({ id: p.id, name: p.name, statement: p.statement, aliases: p.aliases, topic: topicOf(p.id) }));
 	}
 
-	const flipiClient = () =>
-		createClient({ baseUrl: settings.flipiUrl, botToken: settings.botToken, telegramUserId: settings.telegramUserId });
+	const botClient = () => createClient({ baseUrl: settings.botUrl, apiKey: settings.apiKey });
 
-	function missingConfig() {
-		const missing = [];
-		if (!settings.botToken) missing.push("bot token");
-		if (!settings.telegramUserId) missing.push("Telegram user id");
-		return missing;
-	}
+	const missingConfig = () => (settings.apiKey ? [] : ["API key"]);
 
 	async function resolveModel() {
 		const catalog = await ctx.inference.catalog();
@@ -173,9 +172,8 @@ function activate(ctx) {
 			return;
 		}
 
-		const client = flipiClient();
-		const deckId = await client.ensureDeck(settings.deckName.trim());
-		state.deckId = deckId;
+		const client = botClient();
+		await client.stats(); // authenticated: a wrong key fails here, before any model call
 		const model = await resolveModel();
 		log("info", `Writing cards for ${facts.length} new fact(s)…`);
 
@@ -199,16 +197,18 @@ function activate(ctx) {
 			for (const fact of written) {
 				const rec = (state.facts[fact.id] ??= { attempts: 0 });
 				rec.notes ??= [];
-				// Cards already accepted by flipi in an interrupted earlier run are skipped.
+				// Cards already accepted in an interrupted earlier run are skipped;
+				// external_id makes a repeated send harmless on the bot side too.
 				for (const [index, card] of fact.cards.entries()) {
 					if (rec.notes[index]) continue;
-					const created = await client.createCard({
-						deck_id: deckId,
+					const created = await client.addCard({
+						deck: settings.deckName.trim(),
 						front: card.question.trim(),
 						back: card.answer.trim(),
 						tags: ["learnharness"],
+						externalId: `${fact.id}#${index}`,
 					});
-					rec.notes[index] = created.note_id;
+					rec.notes[index] = created.id;
 					sentCards += 1;
 					saveState();
 				}
@@ -289,7 +289,7 @@ function activate(ctx) {
 		};
 	}
 
-	const publicSettings = () => ({ ...settings, botToken: settings.botToken ? "••••" + settings.botToken.slice(-4) : "", hasBotToken: Boolean(settings.botToken) });
+	const publicSettings = () => ({ ...settings, apiKey: settings.apiKey ? "••••" + settings.apiKey.slice(-4) : "", hasApiKey: Boolean(settings.apiKey) });
 
 	ctx.handle("get-settings", () => publicSettings());
 	ctx.handle("save-settings", (patch = {}) => {
@@ -297,10 +297,6 @@ function activate(ctx) {
 		const allowed = new Set(Object.keys(DEFAULT_SETTINGS));
 		for (const key of Object.keys(patch)) if (!allowed.has(key)) throw new Error(`Unknown setting ${key}.`);
 		const next = validateSettings({ ...settings, ...patch });
-		if (next.flipiUrl !== settings.flipiUrl || next.deckName !== settings.deckName || next.botToken !== settings.botToken) {
-			state.deckId = null;
-			saveState();
-		}
 		settings = next;
 		writeJson(files.settings, settings);
 		notify();
@@ -314,10 +310,8 @@ function activate(ctx) {
 	ctx.handle("test-connection", async () => {
 		const missing = missingConfig();
 		if (missing.length) throw new Error(`Fill in: ${missing.join(", ")}.`);
-		const client = flipiClient();
-		await client.health();
-		const decks = await client.listDecks();
-		return { ok: true, decks: decks.length };
+		const stats = await botClient().stats();
+		return { ok: true, total: stats.total, dueNow: stats.due_now };
 	});
 	ctx.handle("retry-failed", () => {
 		for (const rec of Object.values(state.facts)) if (!rec.sentAt) rec.attempts = 0;
@@ -327,4 +321,4 @@ function activate(ctx) {
 	});
 }
 
-module.exports = { activate, validateSettings, DEFAULT_SETTINGS };
+module.exports = { activate, validateSettings, migrateSettings, DEFAULT_SETTINGS };

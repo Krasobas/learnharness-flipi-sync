@@ -6,21 +6,10 @@ const os = require("node:os");
 const path = require("node:path");
 const crypto = require("node:crypto");
 
-const { activate, validateSettings } = require("../plugin/backend.cjs");
-const { signInitData } = require("../plugin/lib/flipi.cjs");
+const { activate, validateSettings, migrateSettings } = require("../plugin/backend.cjs");
 const cards = require("../plugin/lib/cards.cjs");
 
-// Same algorithm flipi uses server-side (app/auth.py: validate_init_data).
-function verifyInitData(initData, botToken) {
-	const params = new URLSearchParams(initData);
-	const hash = params.get("hash");
-	params.delete("hash");
-	const dcs = [...params.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([k, v]) => `${k}=${v}`).join("\n");
-	const secret = crypto.createHmac("sha256", "WebAppData").update(botToken).digest();
-	return crypto.createHmac("sha256", secret).update(dcs).digest("hex") === hash;
-}
-
-const TOKEN = "123456789:AAFakeTokenForTestsOnly_abcdefghij";
+const KEY = "test-api-key-0123456789abcdef0123456789";
 
 function fakeHarness({ propositions, writeCards, failGeneration = false }) {
 	const dataDirectory = fs.mkdtempSync(path.join(os.tmpdir(), "flipi-sync-"));
@@ -62,23 +51,23 @@ function fakeHarness({ propositions, writeCards, failGeneration = false }) {
 	return { ctx, handlers, listeners, tasks, dataDirectory, stop: () => { controller.abort(); cleanups.forEach((fn) => fn()); } };
 }
 
-function fakeFlipi() {
+function fakeBot() {
 	const calls = [];
-	let nextNote = 1;
-	const decks = [];
+	const byExternal = new Map();
 	const fetchImpl = async (url, init) => {
 		const { pathname } = new URL(url);
-		calls.push({ method: init.method, pathname, body: init.body && JSON.parse(init.body), initData: init.headers["X-Telegram-Init-Data"] });
-		assert.ok(verifyInitData(init.headers["X-Telegram-Init-Data"], TOKEN), "init data must verify with the bot token");
-		const json = (status, body) => ({ ok: status < 400, status, text: async () => JSON.stringify(body) });
-		if (pathname === "/api/decks" && init.method === "GET") return json(200, decks);
-		if (pathname === "/api/decks" && init.method === "POST") {
-			const deck = { id: decks.length + 10, name: JSON.parse(init.body).name };
-			decks.push(deck);
-			return json(201, deck);
+		const body = init.body && JSON.parse(init.body);
+		calls.push({ method: init.method, pathname, body });
+		const json = (status, data) => ({ ok: status < 400, status, text: async () => JSON.stringify(data) });
+		if (pathname === "/api/healthz") return json(200, { status: "ok" }); // no auth, like the real bot
+		if (init.headers.Authorization !== `Bearer ${KEY}`) return json(401, { error: "unauthorized" });
+		if (pathname === "/api/stats") return json(200, { total: byExternal.size, due_now: 0 });
+		if (pathname === "/api/cards") {
+			if (byExternal.has(body.external_id)) return json(200, { id: byExternal.get(body.external_id), created: false });
+			byExternal.set(body.external_id, byExternal.size + 1);
+			return json(201, { id: byExternal.size, created: true });
 		}
-		if (pathname === "/api/cards") return json(201, { note_id: nextNote++, cards_created: 1 });
-		return json(404, { detail: "not found" });
+		return json(404, { error: "not found" });
 	};
 	return { calls, fetchImpl };
 }
@@ -96,16 +85,18 @@ async function waitIdle(handlers) {
 	throw new Error("run did not finish");
 }
 
-test("init data verifies with the flipi algorithm and fails with another token", () => {
-	const data = signInitData(TOKEN, { id: 42 });
-	assert.ok(verifyInitData(data, TOKEN));
-	assert.ok(!verifyInitData(data, "999:other"));
+test("0.1.x flipi settings migrate: URL kept, flipi credentials dropped", () => {
+	const s = validateSettings(migrateSettings({ flipiUrl: "http://127.0.0.1:9000", botToken: "1:x", telegramUserId: "1", deckName: "k8s" }));
+	assert.equal(s.botUrl, "http://127.0.0.1:9000");
+	assert.equal(s.deckName, "k8s");
+	assert.equal(s.apiKey, "");
+	assert.ok(!("botToken" in s) && !("telegramUserId" in s));
 });
 
 test("settings validation", () => {
 	assert.equal(validateSettings({}).language, "ru");
-	assert.throws(() => validateSettings({ flipiUrl: "ftp://x" }), /http/);
-	assert.throws(() => validateSettings({ telegramUserId: "abc" }), /digits/);
+	assert.throws(() => validateSettings({ botUrl: "ftp://x" }), /http/);
+	assert.throws(() => validateSettings({ apiKey: "short" }), /API key/);
 	assert.throws(() => validateSettings({ model: "bad model" }), /model/);
 	assert.equal(validateSettings({ model: "custom/my-model" }).model, "custom/my-model");
 });
@@ -124,20 +115,20 @@ test("validator rejects unknown and missing ids", () => {
 });
 
 test("sync sends every new fact once, in the configured language", async () => {
-	const flipi = fakeFlipi();
-	global.fetch = flipi.fetchImpl;
+	const bot = fakeBot();
+	global.fetch = bot.fetchImpl;
 	const h = fakeHarness({ propositions: props, writeCards: (f) => [{ question: `Вопрос про ${f.id}?`, answer: "Ответ" }] });
 	activate(h.ctx);
-	h.handlers["save-settings"]({ botToken: TOKEN, telegramUserId: "100500", deckName: "k8s" });
+	h.handlers["save-settings"]({ apiKey: KEY, deckName: "k8s" });
 
 	h.handlers["sync-now"]();
 	let status = await waitIdle(h.handlers);
 	assert.equal(status.sentFacts, 2, JSON.stringify(status.log));
 	assert.equal(status.sentCards, 2);
 	assert.equal(status.pending, 0);
-	const posted = flipi.calls.filter((c) => c.pathname === "/api/cards");
+	const posted = bot.calls.filter((c) => c.pathname === "/api/cards");
 	assert.equal(posted.length, 2);
-	assert.deepEqual(posted[0].body, { deck_id: 10, front: "Вопрос про n_1?", back: "Ответ", tags: ["learnharness"] });
+	assert.deepEqual(posted[0].body, { deck: "k8s", front: "Вопрос про n_1?", back: "Ответ", tags: ["learnharness"], external_id: "n_1#0" });
 	const task = Object.values(h.tasks)[0];
 	assert.equal(task.input.language, "ru");
 	assert.equal(task.purpose, "user");
@@ -146,21 +137,21 @@ test("sync sends every new fact once, in the configured language", async () => {
 	// Second run: nothing new, nothing re-sent.
 	h.handlers["sync-now"]();
 	status = await waitIdle(h.handlers);
-	assert.equal(flipi.calls.filter((c) => c.pathname === "/api/cards").length, 2);
+	assert.equal(bot.calls.filter((c) => c.pathname === "/api/cards").length, 2);
 
 	// State survives a restart.
 	h.stop();
 	const state = JSON.parse(fs.readFileSync(path.join(h.dataDirectory, "state.json"), "utf8"));
 	assert.ok(state.facts.n_1.sentAt);
 	const settingsMode = fs.statSync(path.join(h.dataDirectory, "settings.json")).mode & 0o777;
-	assert.equal(settingsMode, 0o600, "settings.json holds the bot token and must be private");
+	assert.equal(settingsMode, 0o600, "settings.json holds the API key and must be private");
 });
 
 test("failed generation is counted and retried later, then given up", async () => {
-	global.fetch = fakeFlipi().fetchImpl;
+	global.fetch = fakeBot().fetchImpl;
 	const h = fakeHarness({ propositions: props, failGeneration: true, writeCards: () => [] });
 	activate(h.ctx);
-	h.handlers["save-settings"]({ botToken: TOKEN, telegramUserId: "100500" });
+	h.handlers["save-settings"]({ apiKey: KEY });
 	for (let i = 0; i < 3; i++) {
 		h.handlers["sync-now"]();
 		await waitIdle(h.handlers);
@@ -181,18 +172,32 @@ test("not configured: no model call, a clear warning", async () => {
 	h.handlers["sync-now"]();
 	const status = await waitIdle(h.handlers);
 	assert.equal(Object.keys(h.tasks).length, 0);
-	assert.match(status.log[0].message, /Not configured: bot token, Telegram user id/);
+	assert.match(status.log[0].message, /Not configured: API key/);
 	h.stop();
 });
 
 test("includeExisting=false skips facts learned before the first sync", async () => {
-	global.fetch = fakeFlipi().fetchImpl;
+	global.fetch = fakeBot().fetchImpl;
 	const h = fakeHarness({ propositions: props, writeCards: () => [{ question: "q", answer: "a" }] });
 	activate(h.ctx);
-	h.handlers["save-settings"]({ botToken: TOKEN, telegramUserId: "100500", includeExisting: false });
+	h.handlers["save-settings"]({ apiKey: KEY, includeExisting: false });
 	h.handlers["sync-now"]();
 	const status = await waitIdle(h.handlers);
 	assert.equal(status.sentFacts, 0);
 	assert.equal(status.pending, 0);
+	h.stop();
+});
+
+test("a wrong API key gives a clear error and sends nothing", async () => {
+	const bot = fakeBot();
+	global.fetch = bot.fetchImpl;
+	const h = fakeHarness({ propositions: props, writeCards: () => [{ question: "q", answer: "a" }] });
+	activate(h.ctx);
+	h.handlers["save-settings"]({ apiKey: "wrong-key-wrong-key-wrong-key-123" });
+	h.handlers["sync-now"]();
+	const status = await waitIdle(h.handlers);
+	assert.equal(Object.keys(h.tasks).length, 0, "no model call when the bot refuses the key");
+	assert.match(status.log[0].message, /API key/);
+	await assert.rejects(h.handlers["test-connection"](), /API key/);
 	h.stop();
 });

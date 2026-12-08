@@ -1,4 +1,4 @@
-// flipi-sync frontend: settings page + a small status view.
+// Telegram Cards frontend: settings page + a small status view.
 
 const LANGUAGE_OPTIONS = [
 	{ value: "ru", label: "Русский" },
@@ -30,10 +30,9 @@ export function activate(ctx) {
 	};
 	const rows = (s) => [
 		{ type: "toggle", key: "autoSync", label: "Send automatically", description: "After each lesson (and every 15 minutes while LearnHarness is open).", value: s.autoSync, onChange: (v) => save("autoSync", v) },
-		{ type: "text", key: "flipiUrl", label: "flipi URL", description: "Where the flipi API listens, e.g. http://127.0.0.1:8094 or https://flipi.example.com", value: s.flipiUrl, onChange: (v) => save("flipiUrl", v.trim()) },
-		{ type: "text", key: "botToken", label: "Bot token", description: s.hasBotToken ? "Saved. Paste a new token to replace it." : "Token of YOUR flipi bot from @BotFather — the same one the flipi server uses.", value: s.botToken, onChange: (v) => (v.startsWith("••••") ? undefined : save("botToken", v.trim())) },
-		{ type: "text", key: "telegramUserId", label: "Telegram user id", description: "Your numeric Telegram id (the account that pressed /start in the bot).", value: String(s.telegramUserId ?? ""), onChange: (v) => save("telegramUserId", v.trim()) },
-		{ type: "text", key: "deckName", label: "Deck", description: "Created in flipi if it does not exist.", value: s.deckName, onChange: (v) => save("deckName", v) },
+		{ type: "text", key: "botUrl", label: "Bot URL", description: "Where telegram-cards-bot listens, e.g. http://127.0.0.1:8094 or https://cards.example.com", value: s.botUrl, onChange: (v) => save("botUrl", v.trim()) },
+		{ type: "text", key: "apiKey", label: "API key", description: s.hasApiKey ? "Saved. Paste a new key to replace it." : "API_KEY from the bot's .env (make plugin-settings prints it).", value: s.apiKey, onChange: (v) => (v.startsWith("••••") ? undefined : save("apiKey", v.trim())) },
+		{ type: "text", key: "deckName", label: "Deck", description: "Shown above each card in Telegram.", value: s.deckName, onChange: (v) => save("deckName", v) },
 		{ type: "dropdown", key: "language", label: "Card language", value: s.language, options: LANGUAGE_OPTIONS, onChange: (v) => save("language", v) },
 		{ type: "text", key: "model", label: "Model", description: '"cheap" or "strong" (LearnHarness model slots) or provider/model-id.', value: s.model, onChange: (v) => save("model", v.trim()) },
 		{ type: "number", key: "maxTokens", label: "Max output tokens", description: "Reasoning models think before answering; too low a limit yields no cards.", value: s.maxTokens, min: 1024, max: 200000, step: 1024, onChange: (v) => save("maxTokens", v) },
@@ -41,7 +40,7 @@ export function activate(ctx) {
 		{ type: "toggle", key: "includeExisting", label: "Include facts learned before install", description: "Takes effect on the first sync only.", value: s.includeExisting, onChange: (v) => save("includeExisting", v) },
 	];
 	// Register synchronously during activation, fill in once the backend answers.
-	const placeholder = { autoSync: true, flipiUrl: "", botToken: "", hasBotToken: false, telegramUserId: "", deckName: "", language: "ru", model: "cheap", maxTokens: 16000, delayMinutes: 3, includeExisting: true };
+	const placeholder = { autoSync: true, botUrl: "", apiKey: "", hasApiKey: false, deckName: "", language: "ru", model: "cheap", maxTokens: 16000, delayMinutes: 3, includeExisting: true };
 	handle = ctx.registerSettings({ rows: rows(placeholder) });
 	ctx.cleanup(() => handle.dispose());
 	ctx.call("get-settings").then((s) => handle.update({ rows: rows(s) }));
@@ -63,7 +62,7 @@ export function activate(ctx) {
 				ctx.ui.mountButton(actions, { label: "Sync now", onClick: () => ctx.call("sync-now").then(render, showError) }, { signal }),
 				ctx.ui.mountButton(actions, {
 					label: "Test connection",
-					onClick: () => ctx.call("test-connection").then((r) => { message.textContent = `✓ flipi reachable, ${r.decks} deck(s).`; }, showError),
+					onClick: () => ctx.call("test-connection").then((r) => { message.textContent = `✓ Bot reachable: ${r.total} card(s), ${r.dueNow} due now.`; }, showError),
 				}, { signal }),
 				ctx.ui.mountButton(actions, { label: "Retry failed", onClick: () => ctx.call("retry-failed").then(render, showError) }, { signal }),
 				ctx.ui.mountButton(actions, { label: "Settings", onClick: () => ctx.app.openSettings() }, { signal }),
