@@ -1,0 +1,10 @@
+.flipi-sync { max-width: 48rem; padding: 1.5rem; color: var(--foreground); }
+.flipi-sync h2 { font-size: 1.4rem; margin: 0 0 1rem; }
+.flipi-sync h3 { font-size: 1rem; margin: 1.5rem 0 0.5rem; }
+.flipi-sync__summary p { margin: 0.25rem 0; }
+.flipi-sync__actions { display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: center; margin-top: 1rem; }
+.flipi-sync__message { flex-basis: 100%; margin: 0.25rem 0 0; }
+.flipi-sync__log { list-style: none; padding: 0; margin: 0; font-size: 0.9rem; }
+.flipi-sync__log li { padding: 0.25rem 0; border-bottom: 1px solid var(--border); }
+.flipi-sync__log--error { color: #c0392b; }
+.flipi-sync__log--warn { color: #b9770e; }

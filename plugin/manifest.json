@@ -1,0 +1,12 @@
+{
+  "apiVersion": 1,
+  "id": "flipi-sync",
+  "name": "Telegram Cards (flipi)",
+  "version": "0.1.0",
+  "minAppVersion": "0.7.0",
+  "description": "Turns new knowledge-graph propositions into flashcards in your language and sends them to a self-hosted flipi Telegram bot for spaced repetition. Runs automatically after lessons; uses your configured model and may incur cost.",
+  "author": "Krasobas",
+  "main": "main.js",
+  "backend": "backend.cjs",
+  "styles": "styles.css"
+}
