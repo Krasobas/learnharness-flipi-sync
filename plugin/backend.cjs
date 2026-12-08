@@ -217,6 +217,7 @@ function activate(ctx) {
 				sentFacts += 1;
 				saveState();
 			}
+			notify(); // progress after every batch, not only at the end of the run
 		}
 		log("info", `Sent ${sentCards} card(s) for ${sentFacts} fact(s) to “${settings.deckName}”.`);
 	}

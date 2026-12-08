@@ -81,12 +81,23 @@ export function activate(ctx) {
 				);
 				logList.replaceChildren(...s.log.map((e) => el("li", { className: `flipi-sync__log--${e.level}` }, `${when(e.at)} — ${e.message}`)));
 			}
-			const refresh = () => ctx.call("get-status").then(render, showError);
+			let lastStatus = null;
+			const refresh = () =>
+				ctx.call("get-status").then((s) => {
+					lastStatus = s;
+					render(s);
+				}, showError);
 			const off = ctx.onNotification((event) => {
 				if (event.topic === "status") refresh();
 			});
+			// Notifications are live-only; while a run is active also poll, so a
+			// missed notification never leaves stale numbers on screen.
+			const poll = setInterval(() => {
+				if (lastStatus?.running) refresh();
+			}, 5000);
 			refresh();
 			return () => {
+				clearInterval(poll);
 				off();
 				buttons.forEach((b) => b.dispose());
 				container.replaceChildren();
