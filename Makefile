@@ -15,7 +15,7 @@ TARGET    := $(LH_DATA)/plugins/$(PLUGIN_ID)
 
 .PHONY: test
 test: check ## Run syntax checks and unit tests
-	node --test test/
+	node --test test/*.test.cjs
 
 .PHONY: check
 check: ## Syntax-check every plugin file and the manifest
