@@ -3,8 +3,10 @@
 //
 // After lessons, new knowledge-graph propositions are turned into flashcards
 // by a plugin worker (your configured LearnHarness model) and sent to your
-// telegram-cards-bot. State is kept per proposition id, so every
-// fact is sent once; failures are retried on later runs, up to a limit.
+// telegram-cards-bot, one deck per LearnHarness chat. State is kept per
+// proposition id, so every fact is sent once; failures are retried on later
+// runs, up to a limit. "Rewrite all cards" starts a new generation: every fact
+// is written again and the bot updates its cards in place, keeping progress.
 
 const path = require("node:path");
 const crypto = require("node:crypto");
@@ -16,7 +18,7 @@ const DEFAULT_SETTINGS = Object.freeze({
 	autoSync: true,
 	botUrl: "http://127.0.0.1:8094",
 	apiKey: "",
-	deckName: "LearnHarness",
+	deckName: "LearnHarness", // deck for facts that come from imported notes, not from a chat
 	language: "ru",
 	model: "cheap", // "cheap" | "strong" | "<provider>/<model id>"
 	maxTokens: 16000, // generous: reasoning models spend output on thinking first
@@ -28,6 +30,7 @@ const DEFAULT_SETTINGS = Object.freeze({
 const MAX_ATTEMPTS = 3;
 const PERIODIC_MS = 15 * 60 * 1000;
 const LOG_LIMIT = 50;
+const MAX_PREMISES = 6;
 
 // Settings from 0.1.x (flipi) are converted: the URL is kept, flipi credentials are dropped.
 function migrateSettings(raw) {
@@ -70,6 +73,8 @@ function activate(ctx) {
 	let settings = validateSettings(migrateSettings(readJson(files.settings, {})));
 	let state = readJson(files.state, null) ?? { version: 1, baselineAt: null, facts: {}, lastRun: null, log: [] };
 	if (state.version !== 1) throw new Error(`state.json has unsupported version ${state.version}; refusing to rewrite it.`);
+	state.generation ??= 1; // facts sent by 0.2.x belong to generation 1
+	const isCurrent = (rec) => Boolean(rec?.sentAt) && (rec.gen ?? 1) >= state.generation;
 
 	let running = null; // Promise of the current run
 	let timer = null;
@@ -105,16 +110,33 @@ function activate(ctx) {
 			state.baselineAt = settings.includeExisting ? "1970-01-01T00:00:00.000Z" : new Date().toISOString();
 			saveState();
 		}
-		const topicOf = (id) => {
+		const statements = new Map(graph.propositions.map((p) => [p.id, p.statement]));
+		const premisesOf = new Map();
+		for (const chain of graph.chains ?? []) {
+			const list = premisesOf.get(chain.conclusion) ?? [];
+			for (const id of chain.premises) if (statements.has(id) && !list.includes(statements.get(id))) list.push(statements.get(id));
+			premisesOf.set(chain.conclusion, list);
+		}
+		// The chat that first taught a fact is its deck; facts from imported notes go to the fallback deck.
+		const deckOf = (id) => {
 			const chat = graph.nodeSessions?.[id]?.[0];
-			return chat ? graph.sessions?.[chat] : undefined;
+			if (!chat) return { deck: settings.deckName.trim(), deckKey: null, topic: undefined };
+			const title = String(graph.sessions?.[chat] || "").trim();
+			return { deck: title || settings.deckName.trim(), deckKey: `lh:${chat}`, topic: title || undefined };
 		};
 		return graph.propositions
-			.filter((p) => !state.facts[p.id]?.sentAt)
+			.filter((p) => !isCurrent(state.facts[p.id]))
 			.filter((p) => (state.facts[p.id]?.attempts ?? 0) < MAX_ATTEMPTS)
 			.filter((p) => !p.createdAt || p.createdAt >= state.baselineAt)
 			.sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)))
-			.map((p) => ({ id: p.id, name: p.name, statement: p.statement, aliases: p.aliases, topic: topicOf(p.id) }));
+			.map((p) => ({
+				id: p.id,
+				name: p.name,
+				statement: p.statement,
+				aliases: p.aliases,
+				because: (premisesOf.get(p.id) ?? []).slice(0, MAX_PREMISES),
+				...deckOf(p.id),
+			}));
 	}
 
 	const botClient = () => createClient({ baseUrl: settings.botUrl, apiKey: settings.apiKey });
@@ -177,6 +199,8 @@ function activate(ctx) {
 		const model = await resolveModel();
 		log("info", `Writing cards for ${facts.length} new fact(s)…`);
 
+		const byId = new Map(facts.map((f) => [f.id, f]));
+		const decks = new Set();
 		let sentFacts = 0;
 		let sentCards = 0;
 		for (let i = 0; i < facts.length; i += settings.batchSize) {
@@ -195,23 +219,31 @@ function activate(ctx) {
 				throw error; // stop the run: the next batch would most likely fail the same way
 			}
 			for (const fact of written) {
+				const source = byId.get(fact.id);
 				const rec = (state.facts[fact.id] ??= { attempts: 0 });
 				rec.notes ??= [];
-				// Cards already accepted in an interrupted earlier run are skipped;
-				// external_id makes a repeated send harmless on the bot side too.
+				// The bot updates a card with a known external_id in place (progress kept,
+				// learner edits kept), so sending a card again is always safe.
 				for (const [index, card] of fact.cards.entries()) {
-					if (rec.notes[index]) continue;
-					const created = await client.addCard({
-						deck: settings.deckName.trim(),
+					const sent = await client.addCard({
+						deck: source.deck,
+						deckKey: source.deckKey,
 						front: card.question.trim(),
 						back: card.answer.trim(),
+						explanation: card.explanation.trim(),
 						tags: ["learnharness"],
 						externalId: `${fact.id}#${index}`,
 					});
-					rec.notes[index] = created.id;
+					rec.notes[index] = sent.id;
 					sentCards += 1;
 					saveState();
 				}
+				// A rewrite may produce fewer cards than before: remove the extra old ones.
+				const extra = rec.notes.map((id, i) => (id && i >= fact.cards.length ? `${fact.id}#${i}` : null)).filter(Boolean);
+				if (extra.length) await client.retire(extra);
+				rec.notes.length = fact.cards.length;
+				decks.add(source.deck);
+				rec.gen = state.generation;
 				rec.sentAt = new Date().toISOString();
 				delete rec.lastError;
 				sentFacts += 1;
@@ -219,7 +251,7 @@ function activate(ctx) {
 			}
 			notify(); // progress after every batch, not only at the end of the run
 		}
-		log("info", `Sent ${sentCards} card(s) for ${sentFacts} fact(s) to “${settings.deckName}”.`);
+		log("info", `Sent ${sentCards} card(s) for ${sentFacts} fact(s) to ${[...decks].map((d) => `“${d}”`).join(", ")}.`);
 	}
 
 	function startRun(purpose) {
@@ -282,8 +314,9 @@ function activate(ctx) {
 			missing: missingConfig(),
 			pending,
 			sentFacts: facts.filter((f) => f.sentAt).length,
+			generation: state.generation,
 			sentCards: facts.reduce((n, f) => n + (f.notes?.filter(Boolean).length ?? 0), 0),
-			failedFacts: facts.filter((f) => !f.sentAt && f.attempts >= MAX_ATTEMPTS).length,
+			failedFacts: facts.filter((f) => !isCurrent(f) && f.attempts >= MAX_ATTEMPTS).length,
 			lastRun: state.lastRun,
 			log: state.log.slice(0, 15),
 		};
@@ -314,9 +347,17 @@ function activate(ctx) {
 		return { ok: true, total: stats.total, dueNow: stats.due_now };
 	});
 	ctx.handle("retry-failed", () => {
-		for (const rec of Object.values(state.facts)) if (!rec.sentAt) rec.attempts = 0;
+		for (const rec of Object.values(state.facts)) if (!isCurrent(rec)) rec.attempts = 0;
 		saveState();
 		notify();
+		return status();
+	});
+	ctx.handle("rewrite-all", () => {
+		// Every fact is written again with the current prompt, language and model.
+		state.generation += 1;
+		for (const rec of Object.values(state.facts)) rec.attempts = 0;
+		log("info", "Rewriting all cards: every fact will be written again; progress in the bot is kept.");
+		startRun("user");
 		return status();
 	});
 }

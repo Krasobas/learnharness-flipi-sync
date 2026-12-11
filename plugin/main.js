@@ -32,9 +32,9 @@ export function activate(ctx) {
 		{ type: "toggle", key: "autoSync", label: "Send automatically", description: "After each lesson (and every 15 minutes while LearnHarness is open).", value: s.autoSync, onChange: (v) => save("autoSync", v) },
 		{ type: "text", key: "botUrl", label: "Bot URL", description: "Where telegram-cards-bot listens, e.g. http://127.0.0.1:8094 or https://cards.example.com", value: s.botUrl, onChange: (v) => save("botUrl", v.trim()) },
 		{ type: "text", key: "apiKey", label: "API key", description: s.hasApiKey ? "Saved. Paste a new key to replace it." : "API_KEY from the bot's .env (make plugin-settings prints it).", value: s.apiKey, onChange: (v) => (v.startsWith("••••") ? undefined : save("apiKey", v.trim())) },
-		{ type: "text", key: "deckName", label: "Deck", description: "Shown above each card in Telegram.", value: s.deckName, onChange: (v) => save("deckName", v) },
+		{ type: "text", key: "deckName", label: "Deck for imported notes", description: "Cards from a chat go to a deck named after the chat (rename the chat to rename the deck). Facts from imported notes go here.", value: s.deckName, onChange: (v) => save("deckName", v) },
 		{ type: "dropdown", key: "language", label: "Card language", value: s.language, options: LANGUAGE_OPTIONS, onChange: (v) => save("language", v) },
-		{ type: "text", key: "model", label: "Model", description: '"cheap" or "strong" (LearnHarness model slots) or provider/model-id.', value: s.model, onChange: (v) => save("model", v.trim()) },
+		{ type: "text", key: "model", label: "Model", description: '"cheap" or "strong" (LearnHarness model slots) or provider/model-id. "strong" writes noticeably better cards and translations but costs more.', value: s.model, onChange: (v) => save("model", v.trim()) },
 		{ type: "number", key: "maxTokens", label: "Max output tokens", description: "Reasoning models think before answering; too low a limit yields no cards.", value: s.maxTokens, min: 1024, max: 200000, step: 1024, onChange: (v) => save("maxTokens", v) },
 		{ type: "number", key: "delayMinutes", label: "Delay after a lesson (min)", description: "Lets the knowledge graph finish updating first.", value: s.delayMinutes, min: 0, max: 120, step: 1, onChange: (v) => save("delayMinutes", v) },
 		{ type: "toggle", key: "includeExisting", label: "Include facts learned before install", description: "Takes effect on the first sync only.", value: s.includeExisting, onChange: (v) => save("includeExisting", v) },
@@ -58,6 +58,7 @@ export function activate(ctx) {
 			container.append(root);
 
 			const message = el("p", { className: "flipi-sync__message" });
+			let rewriteArmedAt = 0;
 			const buttons = [
 				ctx.ui.mountButton(actions, { label: "Sync now", onClick: () => ctx.call("sync-now").then(render, showError) }, { signal }),
 				ctx.ui.mountButton(actions, {
@@ -65,6 +66,19 @@ export function activate(ctx) {
 					onClick: () => ctx.call("test-connection").then((r) => { message.textContent = `✓ Bot reachable: ${r.total} card(s), ${r.dueNow} due now.`; }, showError),
 				}, { signal }),
 				ctx.ui.mountButton(actions, { label: "Retry failed", onClick: () => ctx.call("retry-failed").then(render, showError) }, { signal }),
+				ctx.ui.mountButton(actions, {
+					label: "Rewrite all cards",
+					// Two clicks instead of a dialog: the plugin UI API has no confirmation dialog.
+					onClick: () => {
+						if (Date.now() - rewriteArmedAt > 10000) {
+							rewriteArmedAt = Date.now();
+							message.textContent = "Writes every card again with the current prompt and model (uses the model for all facts, may cost money). Progress in the bot and your edits are kept. Click again within 10 s to start.";
+							return;
+						}
+						rewriteArmedAt = 0;
+						ctx.call("rewrite-all").then((s) => { message.textContent = "✓ Rewriting started."; render(s); }, showError);
+					},
+				}, { signal }),
 				ctx.ui.mountButton(actions, { label: "Settings", onClick: () => ctx.app.openSettings() }, { signal }),
 			];
 			actions.append(message);

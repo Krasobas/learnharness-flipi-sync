@@ -42,9 +42,11 @@ function createClient({ baseUrl, apiKey, fetchImpl = globalThis.fetch, timeoutMs
 	return {
 		health: () => request("GET", "/api/healthz"),
 		stats: () => request("GET", "/api/stats"),
-		/** @returns {Promise<{id:number, created:boolean}>} */
-		addCard: ({ front, back, deck, tags, externalId }) =>
-			request("POST", "/api/cards", { front, back, deck, tags, external_id: externalId }),
+		/** @returns {Promise<{id:number, created:boolean, outcome:string}>} */
+		addCard: ({ front, back, explanation, deck, deckKey, tags, externalId }) =>
+			request("POST", "/api/cards", { front, back, explanation, deck, deck_key: deckKey ?? undefined, tags, external_id: externalId }),
+		/** Remove cards the plugin no longer produces (the bot keeps ones the learner edited). */
+		retire: (externalIds) => request("POST", "/api/cards/retire", { external_ids: externalIds }),
 	};
 }
 
